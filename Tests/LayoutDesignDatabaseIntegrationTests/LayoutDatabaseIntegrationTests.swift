@@ -123,12 +123,35 @@ struct LayoutDatabaseIntegrationTests {
         }
     }
 
-    @Test("exact PDK binding controls admission and snapshot invalidation")
+    @Test("exact PDK binding controls admission and snapshot invalidation", .timeLimit(.minutes(1)))
     func exactPDKBindingAndInvalidation() async throws {
         let fixture = try makeFixture()
-        let harness = try await makeHarness()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("layout-runtime-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer {
+            do { try FileManager.default.removeItem(at: directory) }
+            catch { Issue.record("The SQLite fixture could not remove its directory: \(error)") }
+        }
+        let containers = LayoutSQLiteTestContainerProvider(
+            path: directory.appendingPathComponent("database.sqlite").path
+        )
+        let authorizer = LayoutReadTestAuthorizer()
+        let harness = try await makeHarness(containerProvider: containers, authorizer: authorizer)
         let handle = harness.handle
+        defer {
+            _ = await handle.close()
+            _ = await harness.provider.close()
+        }
         let genesis = handle.genesisRevision
+        let closedGenesis = try await handle.openSnapshot(at: genesis)
+        #expect(await closedGenesis.close() == .closed)
+        do {
+            _ = try await LayoutDesignDatabaseSnapshotReader().readState(
+                from: closedGenesis, budget: LayoutDatabaseReadBudget()
+            )
+            Issue.record("A closed absent layout facet returned successful state.")
+        } catch DesignDatabaseRuntimeReadError.snapshotClosed {}
 
         let pdkReceipt = try await commitPDK(
             fixture.pdk,
@@ -182,6 +205,7 @@ struct LayoutDatabaseIntegrationTests {
         let currentSnapshot = try await handle.openSnapshot(
             at: layoutReceipt.candidateRevision
         )
+        defer { _ = await currentSnapshot.close() }
         let current = try await LayoutDesignDatabaseSnapshotReader().readState(
             from: currentSnapshot,
             budget: LayoutDatabaseReadBudget()
@@ -189,6 +213,55 @@ struct LayoutDatabaseIntegrationTests {
         #expect(current.layout == boundState)
         #expect(current.invalidation == nil)
         #expect(current.isSemanticallyCurrent)
+        let document = try LayoutDatabaseCanonicalDocument(state: boundState)
+        let exactBudget = try LayoutDatabaseReadBudget(maximumDocumentByteCount: document.canonicalData.count)
+        #expect(try await LayoutDesignDatabaseSnapshotReader().readState(from: currentSnapshot, budget: exactBudget) == current)
+        do {
+            _ = try await LayoutDesignDatabaseSnapshotReader().readState(
+                from: currentSnapshot,
+                budget: LayoutDatabaseReadBudget(maximumDocumentByteCount: document.canonicalData.count - 1)
+            )
+            Issue.record("Layout bytes exceeded the caller limit.")
+        } catch LayoutDatabaseReadError.documentByteBudgetExceeded {}
+        let originalPage = try #require(document.pages.first)
+        #expect(document.pages.count == 1)
+        var corruptPage = originalPage
+        corruptPage.documentByteCount = UInt64.max
+        try await containers.rewriteLayoutPage(corruptPage)
+        do {
+            _ = try await LayoutDesignDatabaseSnapshotReader().readState(from: currentSnapshot, budget: exactBudget)
+            Issue.record("Unbounded layout metadata reached buffer reservation.")
+        } catch LayoutDatabaseReadError.documentByteBudgetExceeded {}
+        corruptPage.documentByteCount = 1
+        try await containers.rewriteLayoutPage(corruptPage)
+        do {
+            _ = try await LayoutDesignDatabaseSnapshotReader().readState(
+                from: currentSnapshot, budget: LayoutDatabaseReadBudget(maximumDocumentByteCount: 1)
+            )
+            Issue.record("Returned layout payload exceeded cumulative admission.")
+        } catch LayoutDatabaseReadError.documentByteBudgetExceeded {}
+        corruptPage = originalPage
+        corruptPage.documentByteCount -= 1
+        try await containers.rewriteLayoutPage(corruptPage)
+        do {
+            _ = try await LayoutDesignDatabaseSnapshotReader().readState(from: currentSnapshot, budget: exactBudget)
+            Issue.record("Declared layout bytes did not match the complete payload.")
+        } catch LayoutDatabaseReadError.byteCountMismatch {}
+        corruptPage = originalPage
+        corruptPage.payload = ByteString(repeating: 0, count: originalPage.payload.count)
+        try await containers.rewriteLayoutPage(corruptPage)
+        do {
+            _ = try await LayoutDesignDatabaseSnapshotReader().readState(from: currentSnapshot, budget: exactBudget)
+            Issue.record("Layout payload corruption passed the exact facet root.")
+        } catch LayoutDatabaseReadError.facetRootMismatch {}
+        corruptPage = originalPage
+        corruptPage.ordinal = 1
+        try await containers.rewriteLayoutPage(corruptPage)
+        do {
+            _ = try await LayoutDesignDatabaseSnapshotReader().readState(from: currentSnapshot, budget: exactBudget)
+            Issue.record("Noncontiguous layout pages were accepted.")
+        } catch LayoutDatabaseReadError.nonContiguousPages {}
+        try await containers.rewriteLayoutPage(originalPage)
         #expect(await currentSnapshot.close() == .closed)
 
         var changedManifest = try fixture.pdk.validationManifest()
@@ -216,6 +289,7 @@ struct LayoutDatabaseIntegrationTests {
         let staleSnapshot = try await handle.openSnapshot(
             at: changedReceipt.candidateRevision
         )
+        defer { _ = await staleSnapshot.close() }
         let stale = try await LayoutDesignDatabaseSnapshotReader().readState(
             from: staleSnapshot,
             budget: LayoutDatabaseReadBudget()
@@ -225,13 +299,63 @@ struct LayoutDatabaseIntegrationTests {
         #expect(!stale.isSemanticallyCurrent)
         #expect(await staleSnapshot.close() == .closed)
         #expect(try await handle.resolve(.named(.main)) == genesis)
+        let operation = try DesignDatabaseOperationID(rawValue: "retain-exact-layout")
+        let claimID = try DesignRevisionRetentionID(rawValue: "exact-layout-input")
+        let reason = try DesignRevisionRetentionReason(rawValue: "domain-input")
+        let request = DesignRevisionRetentionRequest(
+            operationID: operation, claimID: claimID, revision: layoutReceipt.candidateRevision,
+            reason: reason, evidenceDigest: document.facetRootDigest,
+            requestDigest: try DesignRevisionRetentionDigest.retainingRequest(
+                operationID: operation, claimID: claimID, revision: layoutReceipt.candidateRevision,
+                reason: reason, evidenceDigest: document.facetRootDigest, using: SHA256ContentDigester()
+            )
+        )
+        guard case .applied = try await handle.retain(request) else {
+            throw LayoutIntegrationTestFailure("The exact layout retention was not applied.")
+        }
         #expect(await handle.close() == .closed)
         #expect(await harness.provider.close() == .closed)
+        let reopenedProvider = DesignDatabaseRuntimeProvider(
+            registration: harness.registration, containerProvider: containers,
+            authorizationSubjectScopeID: harness.scope,
+            creationRequestedAuthorization: DesignDatabaseAuthorizationGrantSet([.read]),
+            authorizer: authorizer
+        )
+        let reopened = try await reopenedProvider.open(DesignDatabaseOpenRequest(
+            locator: harness.locator, expectedDatabaseID: handle.databaseID,
+            requiredFeatureCapabilities: DesignCapabilitySet([]),
+            requestedAuthorization: DesignDatabaseAuthorizationGrantSet([.read])
+        ))
+        defer {
+            _ = await reopened.close()
+            _ = await reopenedProvider.close()
+        }
+        let retained = try #require(await reopened.currentRetentionClaim(claimID: claimID))
+        #expect(retained.revision == layoutReceipt.candidateRevision)
+        #expect(retained.ownerSubjectScopeID == harness.scope)
+        #expect(retained.state == .active && retained.generation == 1)
+        let retainedSnapshot = try await reopened.openSnapshot(at: retained.revision)
+        defer { _ = await retainedSnapshot.close() }
+        #expect(try await LayoutDesignDatabaseSnapshotReader().readState(from: retainedSnapshot, budget: exactBudget) == current)
+        #expect(await retainedSnapshot.close() == .closed)
+        await authorizer.setReadAllowed(false)
+        do {
+            _ = try await reopened.openSnapshot(at: retained.revision)
+            Issue.record("Revoked layout read admission opened a new snapshot.")
+        } catch DesignDatabaseError.unauthorized {}
+        #expect(await reopened.close() == .closed)
+        #expect(await reopenedProvider.close() == .closed)
     }
 
-    private func makeHarness() async throws -> (
+    private func makeHarness(
+        containerProvider: any DesignDatabaseRuntimeContainerProviding,
+        authorizer: any DesignDatabaseAuthorizing
+    ) async throws -> (
         provider: DesignDatabaseRuntimeProvider,
-        handle: any DesignDatabaseHandle
+        handle: any DesignDatabaseHandle,
+        registration: DesignDatabaseRuntimeRegistrationBundle,
+        locator: DesignDatabaseLocator,
+        scope: DesignAuthorizationSubjectScopeID
     ) {
         let registration = try DesignDatabaseRuntimeRegistrationBuilder().build(
             schemaVersion: Schema.Version(1, 0, 0),
@@ -261,14 +385,15 @@ struct LayoutDatabaseIntegrationTests {
         )
         let provider = DesignDatabaseRuntimeProvider(
             registration: registration,
-            containerProvider: LayoutDatabaseTestContainerProvider(),
+            containerProvider: containerProvider,
             authorizationSubjectScopeID: subjectScopeID,
             creationRequestedAuthorization: DesignDatabaseAuthorizationGrantSet([
                 .read,
                 .proposeCandidate,
                 .inspectOwnOperationOutcome,
+                .retain,
             ]),
-            authorizer: LayoutDatabaseTestAuthorizer()
+            authorizer: authorizer
         )
         let handle = try await provider.create(
             DesignDatabaseCreateRequest(
@@ -281,7 +406,7 @@ struct LayoutDatabaseIntegrationTests {
                 requestDigest: canonical.requestDigest
             )
         )
-        return (provider, handle)
+        return (provider, handle, registration, locator, subjectScopeID)
     }
 
     private func commitPDK(

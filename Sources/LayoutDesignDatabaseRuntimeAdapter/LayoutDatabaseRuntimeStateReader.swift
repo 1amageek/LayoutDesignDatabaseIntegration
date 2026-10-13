@@ -26,6 +26,7 @@ public struct LayoutDatabaseRuntimeStateReader: Sendable {
         var pages: [LayoutDatabaseFacetPage] = []
         pages.reserveCapacity(min(budget.maximumPageCount, budget.pageFetchLimit))
         var continuation: DatabaseScanContinuation?
+        var payloadByteCount = 0
         repeat {
             let page = try await reads.scan(
                 LayoutDatabaseFacetPage.self,
@@ -33,26 +34,34 @@ public struct LayoutDatabaseRuntimeStateReader: Sendable {
                 after: continuation,
                 limit: budget.pageFetchLimit
             )
-            pages.append(contentsOf: page.items)
-            guard pages.count <= budget.maximumPageCount else {
+            guard page.items.count <= budget.maximumPageCount - pages.count else {
                 throw LayoutDatabaseReadError.pageBudgetExceeded(
                     limit: budget.maximumPageCount
                 )
             }
+            for item in page.items {
+                _ = try budget.documentCapacity(item.documentByteCount)
+                payloadByteCount = try budget.addingPayloadBytes(item.payload.count, to: payloadByteCount)
+            }
+            pages.append(contentsOf: page.items)
             continuation = page.continuation
         } while continuation != nil
-        return try decode(pages: pages, expectedRoot: expectedRoot)
+        return try decode(pages: pages, expectedRoot: expectedRoot,
+                          payloadByteCount: payloadByteCount, budget: budget)
     }
 
     private func decode(
         pages: [LayoutDatabaseFacetPage],
-        expectedRoot: ContentDigest
+        expectedRoot: ContentDigest,
+        payloadByteCount: Int,
+        budget: LayoutDatabaseReadBudget
     ) throws -> LayoutDatabaseState {
         guard let first = pages.first else {
             throw LayoutDatabaseReadError.missingFacetPages
         }
         let ordered = pages.sorted { $0.ordinal < $1.ordinal }
-        guard first.pageCount == UInt64(ordered.count),
+        guard first.documentDigest == expectedRoot.hexadecimalValue,
+              first.pageCount == UInt64(ordered.count),
               ordered.allSatisfy({ page in
                   page.facetID == LayoutDatabaseFacet.layout.rawValue
                       && page.pageCount == first.pageCount
@@ -66,8 +75,11 @@ public struct LayoutDatabaseRuntimeStateReader: Sendable {
                 throw LayoutDatabaseReadError.nonContiguousPages
             }
         }
-        guard let capacity = Int(exactly: first.documentByteCount) else {
-            throw LayoutDatabaseReadError.inconsistentPageMetadata
+        let capacity = try budget.documentCapacity(first.documentByteCount)
+        guard payloadByteCount == capacity else {
+            throw LayoutDatabaseReadError.byteCountMismatch(
+                expected: first.documentByteCount, actual: UInt64(payloadByteCount)
+            )
         }
         var data = Data()
         data.reserveCapacity(capacity)

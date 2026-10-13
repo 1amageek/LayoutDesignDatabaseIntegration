@@ -48,18 +48,16 @@ public struct LayoutDesignDatabaseSnapshotReader:
         budget: LayoutDatabaseReadBudget
     ) async throws -> LayoutDatabaseState? {
         let facetID = try LayoutDatabaseFacet.layout.designFacetID
-        guard let expectedRoot = snapshot.facetRoots.first(where: {
-            $0.facetID == facetID
-        })?.digest else {
-            return nil
-        }
         guard let runtimeSnapshot = snapshot as? DesignDatabaseRuntimeSnapshot else {
             throw LayoutDatabaseReadError.unsupportedSnapshotImplementation
         }
         return try await runtimeSnapshot.withRuntimeReads(
             maximumReadCount: try budget.runtimeReadCount
         ) { reads in
-            try await LayoutDatabaseRuntimeStateReader().read(
+            guard let expectedRoot = snapshot.facetRoots.first(where: {
+                $0.facetID == facetID
+            })?.digest else { return nil }
+            return try await LayoutDatabaseRuntimeStateReader().read(
                 expectedRoot: expectedRoot,
                 from: reads,
                 budget: budget
