@@ -51,3 +51,14 @@ Existing schema/runtime tests own domain behavior. The Runtime child owns actual
 public SQLite publication, exact PDK source refusal/invalidation, bounded reads and
 retention/reopen evidence. These native host proofs do not establish numerical,
 geometry or process qualification beyond the exercised integration contract.
+
+## Final Dependency Floor Compatibility
+
+[Package.swift](Package.swift) owns the final exact CircuiteFoundation, database,
+PDK, PDK integration and native layout selectors. Canonical layout/domain source
+contracts remain unchanged. The existing public SQLite
+`exactPDKBindingAndInvalidation` method verifies this caller's publication, exact
+PDK source and unknown-layer refusal, explicit invalidation, bounded live reads,
+retained exact reopening and authorization. Existing schema/reader evidence
+remains valid. This host-only adoption changes no geometry, model, codec or parser
+law and does not qualify an external layout file or manufacturing process.
