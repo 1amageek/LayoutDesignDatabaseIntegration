@@ -13,7 +13,7 @@ owns geometry/document semantics; DesignDatabase owns storage and publication.
 |---|---|---|---|---|
 | [Package](../../DESIGN.md) | parent | Integration scope | Composes schema and Runtime | Host-only targets |
 | [Runtime](../LayoutDesignDatabaseRuntimeAdapter/DESIGN.md) | used by | Canonical codec/pages/plans | Validates exact base and publishes state | Preserve document meaning |
-| [Layout](../../../semiconductor-layout/DESIGN.md) | depends on | LayoutDocument/validator | Supplies geometry and topology values | Producer changes require codec/consumer checks |
+| [Layout](../../../../Products/semiconductor-layout/DESIGN.md) | depends on | LayoutDocument/validator | Supplies geometry and topology values | Producer changes require codec/consumer checks |
 | [PDK schema](../../../PDKDesignDatabaseIntegration/Sources/PDKDesignDatabaseSchema/DESIGN.md) | depends on | Process state and source binding | Supplies exact process identity | Preserve source revision/root |
 
 ## Architecture

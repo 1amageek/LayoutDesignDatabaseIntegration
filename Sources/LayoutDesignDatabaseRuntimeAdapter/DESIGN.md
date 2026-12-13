@@ -15,7 +15,7 @@ snapshot leases. LayoutCore owns geometry; this adapter adds no geometry algorit
 | [Package](../../DESIGN.md) | parent | Host integration | Composes schema/Runtime | No portable dependency reversal |
 | [Schema](../LayoutDesignDatabaseSchema/DESIGN.md) | depends on | Canonical state/pages/plans | Supplies immutable payloads | Preserve v1 identity and document semantics |
 | [PDK Runtime](../../../PDKDesignDatabaseIntegration/Sources/PDKDesignDatabaseRuntimeAdapter/DESIGN.md) | depends on | Bounded process reader | Validates exact source PDK | Use public read/contribution contracts |
-| [Database](../../../DesignDatabase/DESIGN.md) | depends on | Runtime admission and snapshot lifecycle | Owns revision authority | No private storage bypass |
+| [Database](../../../../Foundation/DesignDatabase/DESIGN.md) | depends on | Runtime admission and snapshot lifecycle | Owns revision authority | No private storage bypass |
 
 ## Architecture
 ```text
